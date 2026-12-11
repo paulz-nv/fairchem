@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from fairchem.core.common.nvtx import nvtx_range_with_backward
 from fairchem.core.graph.radius_graph_pbc import (
     radius_graph_pbc,
     radius_graph_pbc_v2,
@@ -83,17 +84,24 @@ def get_pbc_distances(
 ):
     row, col = edge_index
 
-    with torch.cuda.nvtx.range("get_pbc_distances"):
+    with nvtx_range_with_backward("get_pbc_distances") as nvtx_ctx:
+        pos, cell = nvtx_ctx.push(pos, cell)
         distance_vectors = pos[row] - pos[col]
 
         # correct for pbc
         neighbors = neighbors.to(cell.device)
         cell = torch.repeat_interleave(cell, neighbors, dim=0)
         offsets = cell_offsets.to(dtype=cell.dtype).view(-1, 1, 3).bmm(cell).view(-1, 3)
-        distance_vectors += offsets
+        distance_vectors = distance_vectors + offsets
 
-        # compute distances   
+        # compute distances
         distances = distance_vectors.norm(dim=-1)
+        if return_offsets:
+            distance_vectors, distances, offsets = nvtx_ctx.pop(
+                distance_vectors, distances, offsets
+            )
+        else:
+            distance_vectors, distances = nvtx_ctx.pop(distance_vectors, distances)
 
     # redundancy: remove zero distances
     nonzero_idx = torch.arange(len(distances), device=distances.device)[distances != 0]

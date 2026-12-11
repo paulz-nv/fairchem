@@ -7,27 +7,16 @@ LICENSE file in the root directory of this source tree.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import Iterator, Literal
+from typing import Literal
 
 import torch
-from torch.profiler import record_function
 
 from fairchem.core.common import gp_utils
-
-
-@contextmanager
-def _record_cuda_nvtx_range(name: str) -> Iterator[None]:
-    nvtx_range_pushed = False
-    if torch.cuda.is_available():
-        torch.cuda.nvtx.range_push(name)
-        nvtx_range_pushed = True
-    try:
-        with record_function(name):
-            yield
-    finally:
-        if nvtx_range_pushed:
-            torch.cuda.nvtx.range_pop()
+from fairchem.core.common.nvtx import (
+    nvtx_backward_phase,
+    nvtx_range_with_backward,
+    record_cuda_nvtx_range,
+)
 
 
 def get_l_component_range(x: torch.Tensor, l_min: int, l_max: int) -> torch.Tensor:
@@ -132,12 +121,14 @@ def compute_energy(
     ).squeeze(1)
     node_energy = energy_block(scalar_embedding)
     node_energy_flat = node_energy.view(-1)
-    with _record_cuda_nvtx_range("ReduceNodeToSystemEnergy"):
+    with nvtx_range_with_backward("ReduceNodeToSystemEnergy") as nvtx_ctx:
+        node_energy_flat = nvtx_ctx.push(node_energy_flat)
         energy, energy_part = reduce_node_to_system(
             node_energy_flat,
             batch,
             num_systems,
         )
+        energy, energy_part = nvtx_ctx.pop(energy, energy_part)
 
     if reduce == "sum":
         pass
@@ -166,17 +157,22 @@ def compute_forces(
     Returns:
         Forces tensor of shape [N, 3].
     """
-    with _record_cuda_nvtx_range("AutogradForces.first_derivative"):
+    with (
+        record_cuda_nvtx_range("AutogradForces.first_derivative"),
+        nvtx_backward_phase("ForceBackward"),
+    ):
         (grad,) = torch.autograd.grad(
             energy_part.sum(),
             pos,
             create_graph=training,
         )
-    with _record_cuda_nvtx_range("AutogradForces.postprocess"):
+    with nvtx_range_with_backward("AutogradForces.postprocess") as nvtx_ctx:
+        grad = nvtx_ctx.push(grad)
         forces = torch.neg(grad)
 
         if gp_utils.initialized():
             forces = gp_utils.reduce_from_model_parallel_region(forces)
+        forces = nvtx_ctx.pop(forces)
 
     return forces
 
@@ -212,40 +208,51 @@ def compute_forces_and_stress(
         - forces: Shape [N, 3].
         - stress: Shape [num_systems, 9] (flattened 3x3 tensor).
     """
-    with _record_cuda_nvtx_range("AutogradForcesAndStress.first_derivative"):
+    with (
+        record_cuda_nvtx_range("AutogradForcesAndStress.first_derivative"),
+        nvtx_backward_phase("ForceBackward"),
+    ):
         grads = torch.autograd.grad(
             [energy_part.sum()],
             [pos, cell],
             create_graph=training,
         )
 
-    with _record_cuda_nvtx_range("AutogradForcesAndStress.postprocess"):
-        num_systems = cell.shape[0]
+    with nvtx_range_with_backward("AutogradForcesAndStress.postprocess") as nvtx_ctx:
+        grad_pos_raw, grad_cell_raw, pos_in, cell_in = nvtx_ctx.push(
+            grads[0], grads[1], pos, cell
+        )
+        num_systems = cell_in.shape[0]
 
         # Compute pos_virial from LOCAL (unreduced) gradients so that
         # reduce_node_to_system performs the single correct GP all-reduce.
         # Using already-reduced gradients here would cause double-reduction
         # since reduce_node_to_system also calls reduce_from_model_parallel_region.
-        pos_virial_per_atom = grads[0].unsqueeze(2) * pos.unsqueeze(1)  # [N, 3, 3]
-        with _record_cuda_nvtx_range("ReduceNodeToSystemStress"):
+        pos_virial_per_atom = grad_pos_raw.unsqueeze(2) * pos_in.unsqueeze(
+            1
+        )  # [N, 3, 3]
+        with nvtx_range_with_backward("ReduceNodeToSystemStress") as stress_nvtx_ctx:
+            pos_virial_per_atom = stress_nvtx_ctx.push(pos_virial_per_atom)
             pos_virial, _ = reduce_node_to_system(
                 pos_virial_per_atom, batch, num_systems
             )
+            pos_virial = stress_nvtx_ctx.pop(pos_virial)
 
         # Now all-reduce gradients for forces and cell_virial
         if gp_utils.initialized():
-            grad_pos = gp_utils.reduce_from_model_parallel_region(grads[0])
-            grad_cell = gp_utils.reduce_from_model_parallel_region(grads[1])
+            grad_pos = gp_utils.reduce_from_model_parallel_region(grad_pos_raw)
+            grad_cell = gp_utils.reduce_from_model_parallel_region(grad_cell_raw)
         else:
-            grad_pos, grad_cell = grads[0], grads[1]
+            grad_pos, grad_cell = grad_pos_raw, grad_cell_raw
 
         forces = torch.neg(grad_pos)
-        cell_virial = cell.mT @ grad_cell  # [B, 3, 3]
+        cell_virial = cell_in.mT @ grad_cell  # [B, 3, 3]
 
         virial = (pos_virial + pos_virial.mT + cell_virial + cell_virial.mT) / 2
-        volume = torch.det(cell).abs().unsqueeze(-1)
+        volume = torch.det(cell_in).abs().unsqueeze(-1)
         stress = virial / volume.view(-1, 1, 1)
         stress = stress.view(-1, 9)
+        forces, stress = nvtx_ctx.pop(forces, stress)
 
     return forces, stress
 

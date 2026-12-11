@@ -43,6 +43,7 @@ from fairchem.core.common import distutils, gp_utils
 from fairchem.core.common.distutils import (
     get_device_for_local_rank,
 )
+from fairchem.core.common.nvtx import nvtx_backward_phase
 from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import StrEnum
 from fairchem.core.components.train.train_runner import Checkpointable
@@ -773,7 +774,10 @@ class MLIPTrainEvalUnit(
                         loss_dict = compute_loss(self.tasks, pred, batch_on_device)
                 scalar_loss = sum(loss_dict.values())
                 self.optimizer.zero_grad()
-                with _record_cuda_nvtx_range("gradient-backward"):
+                with (
+                    _record_cuda_nvtx_range("gradient-backward"),
+                    nvtx_backward_phase("WeightBackward"),
+                ):
                     scalar_loss.backward()
 
             if self.debug_checksums_save_path:
@@ -862,9 +866,7 @@ class MLIPTrainEvalUnit(
                     atoms_per_system = [int(value) for value in data.natoms.tolist()]
                     edges_per_system = [
                         int(value)
-                        for value in data.get(
-                            "generated_nedges", data.nedges
-                        ).tolist()
+                        for value in data.get("generated_nedges", data.nedges).tolist()
                     ]
                     logging.info(
                         {

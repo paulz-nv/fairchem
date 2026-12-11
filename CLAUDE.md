@@ -13,11 +13,35 @@ pytest tests/core/models/test_uma.py -vv
 pytest tests/core -m "not gpu"
 
 # Lint & format — REQUIRED for every modified file before committing
-pre-commit run --files path/to/modified_file.py
+/home/scratch.e2e_hpc/venv/python3.13_uma/bin/pre-commit run --files path/to/modified_file.py
 
 # CLI
 fairchem -c config.yaml [overrides...]
 ```
+
+### Nsight Systems Benchmarking
+
+`TrainingBenchmarkRunner` runs baseline before candidate. With
+`--capture-range cudaProfilerApi --capture-range-end stop`, Nsight Systems
+captures only the baseline range; the candidate runs after collection has
+stopped. Compare baseline steps between nsys and no-nsys runs when calculating
+profiling overhead.
+
+### Candl Modeling
+
+PyTorch `F.linear` flattens the leading dimensions of a rank-3 input such as
+`[edges, 2, channels]` into one GEMM. Do not lower this directly to Candl
+`BatchedGemm`, which models `M=2, batch=edges` and may multiply shared-weight
+traffic by the edge count. Reshape to `[2 * edges, channels]` before the GEMM
+and restore the rank-3 output afterward.
+
+For PyTorch-loop MOLE, model slicing and shape-only views as zero-time
+operations. Nsight shows one weight contiguous copy per `F.linear`, additional
+input copies for second-convolution `m1`/`m2`, and per-system bias epilogues;
+represent those as explicit timed operations around each system GEMM.
+`torch.einsum("eoi,be->boi")` returns logical `[B,O,I]` weights in an observed
+physical `[O,I,B]` layout with stride `[1, I * B, B]`, so each `weights[n]`
+requires layout materialization before its SGEMM.
 
 ## Code Style
 
@@ -176,6 +200,10 @@ ASE Atoms -> AtomicData.from_ase() -> graph generation -> backbone -> heads -> p
 Optional targets: `energy, forces, stress`.
 
 Batching via `atomicdata_list_to_batch()`. Multi-task collation via `MTCollater` (fills missing targets with `inf` for loss masking).
+
+When `otf_graph=True`, input `edge_index`/`nedges` can be empty. Runtime edge
+counts must come from the graph generated inside the backbone
+(`graph_dict["neighbors"]`), not from the input batch.
 
 ### Configuration (Hydra)
 

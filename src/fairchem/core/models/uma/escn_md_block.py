@@ -8,8 +8,7 @@ LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -17,6 +16,10 @@ from torch.profiler import record_function
 from typing_extensions import Literal
 
 from fairchem.core.common import gp_utils
+from fairchem.core.common.nvtx import (
+    nvtx_range_with_backward,
+    record_cuda_nvtx_range,
+)
 from fairchem.core.common.parallelism.graph_parallel_a2a import (
     GPContext,
     all_to_all_collect,
@@ -35,20 +38,6 @@ from fairchem.core.models.uma.nn.so3_layers import SO3_Linear
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping, SO3_Grid
     from fairchem.core.models.uma.nn.execution_backends import ExecutionBackend
-
-
-@contextmanager
-def _record_cuda_nvtx_range(name: str) -> Iterator[None]:
-    nvtx_range_pushed = False
-    if torch.cuda.is_available():
-        torch.cuda.nvtx.range_push(name)
-        nvtx_range_pushed = True
-    try:
-        with record_function(name):
-            yield
-    finally:
-        if nvtx_range_pushed:
-            torch.cuda.nvtx.range_pop()
 
 
 def set_mole_ac_start_index(module: nn.Module, index: int) -> None:
@@ -231,7 +220,10 @@ class Edgewise(torch.nn.Module):
         # under here for this chunking to work properly with MoLE
         set_mole_ac_start_index(self, ac_mole_start_idx)
 
-        with _record_cuda_nvtx_range("SO2Conv"):
+        with nvtx_range_with_backward("SO2Conv") as nvtx_ctx:
+            x_full, x_edge, wigner, wigner_inv_envelope = nvtx_ctx.push(
+                x_full, x_edge, wigner, wigner_inv_envelope
+            )
             # Both paths scatter via the caller-provided ``scatter_target``,
             # which the outer forward() pre-remaps for whichever GP mode is
             # active (A2A, allgather, or no GP). That keeps the fused fast
@@ -259,6 +251,7 @@ class Edgewise(torch.nn.Module):
                     scatter_target,
                     x_original_shape,
                 )
+            new_embedding = nvtx_ctx.pop(new_embedding)
 
         # reset ac start index
         set_mole_ac_start_index(self, 0)
@@ -463,10 +456,13 @@ class eSCNMD_Block(torch.nn.Module):
         x = self.norm_1(x)
 
         if sys_node_embedding is not None:
-            with _record_cuda_nvtx_range("AddSystemEmbeddingToL0"):
+            with record_cuda_nvtx_range("AddSystemEmbeddingToL0"):
                 x[:, 0, :] = x[:, 0, :] + sys_node_embedding
 
-        with _record_cuda_nvtx_range("edgewise"):
+        with nvtx_range_with_backward("edgewise") as nvtx_ctx:
+            x, x_res, x_edge, wigner, wigner_inv_envelope = nvtx_ctx.push(
+                x, x_res, x_edge, wigner, wigner_inv_envelope
+            )
             x = self.edge_wise(
                 x,
                 x_edge,
@@ -478,12 +474,15 @@ class eSCNMD_Block(torch.nn.Module):
                 gp_ctx=gp_ctx,
             )
             x = x + x_res
+            x = nvtx_ctx.pop(x)
 
         x_res = x
         x = self.norm_2(x)
 
-        with _record_cuda_nvtx_range("atomwise"):
+        with nvtx_range_with_backward("atomwise") as nvtx_ctx:
+            x, x_res = nvtx_ctx.push(x, x_res)
             x = self.atom_wise(x)
             x = x + x_res
+            x = nvtx_ctx.pop(x)
 
         return x

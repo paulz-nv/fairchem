@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn as nn
@@ -19,6 +18,10 @@ from omegaconf import DictConfig, ListConfig
 from torch.profiler import record_function
 
 from fairchem.core.common import gp_utils
+from fairchem.core.common.nvtx import (
+    nvtx_range_with_backward,
+    record_cuda_nvtx_range,
+)
 from fairchem.core.common.parallelism.graph_parallel_a2a import (
     GPContext,
     build_gp_context,
@@ -85,31 +88,6 @@ if TYPE_CHECKING:
 
 ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE = 1024 * 128
 AUTO_EDGE_CHUNK_FRACTION = 0.05
-_NVTX_SYNC_ENABLED = os.getenv("FAIRCHEM_NVTX_SYNC", "0") == "1"
-
-
-@contextmanager
-def _record_cuda_nvtx_range(name: str, synchronize: bool = False) -> Iterator[None]:
-    """
-    Record a phase in both PyTorch profiler and CUDA NVTX.
-    """
-    nvtx_range_pushed = False
-    should_synchronize = (
-        synchronize and _NVTX_SYNC_ENABLED and torch.cuda.is_available()
-    )
-    if should_synchronize:
-        torch.cuda.synchronize()
-    if torch.cuda.is_available():
-        torch.cuda.nvtx.range_push(name)
-        nvtx_range_pushed = True
-    try:
-        with record_function(name):
-            yield
-    finally:
-        if nvtx_range_pushed:
-            if should_synchronize:
-                torch.cuda.synchronize()
-            torch.cuda.nvtx.range_pop()
 
 
 @dataclass
@@ -583,7 +561,10 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         self, edge_distance_vecs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.use_quaternion_wigner:
-            with _record_cuda_nvtx_range("obtain rotmat wigner quaternion"):
+            with nvtx_range_with_backward(
+                "obtain rotmat wigner quaternion"
+            ) as nvtx_ctx:
+                edge_distance_vecs = nvtx_ctx.push(edge_distance_vecs)
                 wigner, wigner_inv = axis_angle_wigner_hybrid(
                     edge_distance_vecs,
                     self.lmax,
@@ -592,13 +573,15 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                     custom_kernels=self.wigner_data.custom_kernels,
                     compact_l2=getattr(self.backend, "supports_fused_edgewise", False),
                 )
+                wigner, wigner_inv = nvtx_ctx.pop(wigner, wigner_inv)
         else:
             Jd_buffers = [
                 getattr(self, f"Jd_{l}").type(edge_distance_vecs.dtype)
                 for l in range(self.lmax + 1)
             ]
 
-            with _record_cuda_nvtx_range("obtain rotmat wigner original"):
+            with nvtx_range_with_backward("obtain rotmat wigner original") as nvtx_ctx:
+                edge_distance_vecs = nvtx_ctx.push(edge_distance_vecs)
                 euler_angles = init_edge_rot_euler_angles(edge_distance_vecs)
                 wigner = eulers_to_wigner(
                     euler_angles,
@@ -607,12 +590,13 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                     Jd_buffers,
                 )
                 wigner_inv = torch.transpose(wigner, 1, 2).contiguous()
+                wigner, wigner_inv = nvtx_ctx.pop(wigner, wigner_inv)
 
         # Both Wigner implementations return contiguous matrices or blocks.
         return wigner, wigner_inv
 
     def csd_embedding(self, charge, spin, dataset):
-        with _record_cuda_nvtx_range("charge spin dataset embeddings"):
+        with record_cuda_nvtx_range("charge spin dataset embeddings"):
             # Add charge, spin, and dataset embeddings
             chg_emb = self.charge_embedding(charge)
             spin_emb = self.spin_embedding(spin)
@@ -811,8 +795,20 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             if self.regress_config.stress and not data_dict["cell"].requires_grad:
                 data_dict["cell"].requires_grad_(True)
 
-        with _record_cuda_nvtx_range("GenerateGraphEdgeVectors"):
-            graph_dict = self._generate_graph(data_dict)
+        orig_pos = data_dict["pos"]
+        orig_cell = data_dict["cell"]
+        with nvtx_range_with_backward("GenerateGraphEdgeVectors") as nvtx_ctx:
+            pos_in, cell_in = nvtx_ctx.push(orig_pos, orig_cell)
+            data_dict["pos"] = pos_in
+            data_dict["cell"] = cell_in
+            try:
+                graph_dict = self._generate_graph(data_dict)
+            finally:
+                data_dict["pos"] = orig_pos
+                data_dict["cell"] = orig_cell
+            graph_dict["edge_distance"], graph_dict["edge_distance_vec"] = nvtx_ctx.pop(
+                graph_dict["edge_distance"], graph_dict["edge_distance_vec"]
+            )
         data_dict["generated_nedges"] = graph_dict.get("neighbors", data_dict["nedges"])
         if torch.cuda.is_available():
             num_systems = len(data_dict["natoms"])
@@ -822,9 +818,10 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 f"batch_systems_{num_systems}_atoms_{num_atoms}_edges_{num_edges}"
             )
 
-        with _record_cuda_nvtx_range("PrepareWigner"):
+        with nvtx_range_with_backward("PrepareWigner") as nvtx_ctx:
+            edge_distance_vec_in = nvtx_ctx.push(graph_dict["edge_distance_vec"])
             wigner, wigner_inv = self._get_rotmat_and_wigner(
-                graph_dict["edge_distance_vec"],
+                edge_distance_vec_in,
             )
             coefficient_index = (
                 self.coefficient_index if self.mmax != self.lmax else None
@@ -835,13 +832,15 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 self.mappingReduced,
                 coefficient_index,
             )
+            wigner, wigner_inv = nvtx_ctx.pop(wigner, wigner_inv)
 
         ###############################################################
         # Initialize node embeddings
         ###############################################################
 
         # Init per node representations using an atomic number based embedding
-        with _record_cuda_nvtx_range("atom embedding"):
+        with nvtx_range_with_backward("atom embedding") as nvtx_ctx:
+            csd_mixed_emb_in = nvtx_ctx.push(csd_mixed_emb)
             x_message = torch.zeros(
                 data_dict["atomic_numbers"].shape[0],
                 self.sph_feature_size,
@@ -851,8 +850,9 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             )
             x_message[:, 0, :] = self.sphere_embedding(data_dict["atomic_numbers"])
 
-            sys_node_embedding = csd_mixed_emb[data_dict["batch"]]
+            sys_node_embedding = csd_mixed_emb_in[data_dict["batch"]]
             x_message[:, 0, :] = x_message[:, 0, :] + sys_node_embedding
+            x_message, sys_node_embedding = nvtx_ctx.pop(x_message, sys_node_embedding)
 
         ###
         # Hook to allow MOLE
@@ -869,13 +869,21 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         gp_ctx: GPContext | None = data_dict.get("gp_ctx", None)
 
         # edge degree embedding
-        with _record_cuda_nvtx_range("edge embedding"):
-            dist_scaled = graph_dict["edge_distance"] / self.cutoff
-            edge_envelope = self.envelope(dist_scaled).reshape(-1, 1)
-            with _record_cuda_nvtx_range("GaussianSmearing"):
-                edge_distance_embedding = self.distance_expansion(
-                    graph_dict["edge_distance"]
+        with nvtx_range_with_backward("edge embedding") as edge_nvtx_ctx:
+            if graph_dict["edge_distance"].requires_grad or wigner_inv.requires_grad:
+                edge_distance_in, wigner_inv_in = edge_nvtx_ctx.push(
+                    graph_dict["edge_distance"], wigner_inv
                 )
+            else:
+                edge_distance_in = graph_dict["edge_distance"]
+                wigner_inv_in = wigner_inv
+                x_message = edge_nvtx_ctx.push(x_message)
+            dist_scaled = edge_distance_in / self.cutoff
+            edge_envelope = self.envelope(dist_scaled).reshape(-1, 1)
+            with nvtx_range_with_backward("GaussianSmearing") as gs_nvtx_ctx:
+                gs_dist_in = gs_nvtx_ctx.push(edge_distance_in)
+                edge_distance_embedding = self.distance_expansion(gs_dist_in)
+                edge_distance_embedding = gs_nvtx_ctx.pop(edge_distance_embedding)
             source_embedding = self.source_embedding(
                 data_dict["atomic_numbers_full"][graph_dict["edge_index"][0]]
             )
@@ -888,16 +896,23 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             )
 
             # Pre-fuse envelope into wigner_inv
-            with _record_cuda_nvtx_range("PrepareWignerInvEnvelope"):
-                if wigner_inv.ndim == 3:
-                    edge_envelope = edge_envelope.unsqueeze(-1)
-                wigner_inv_envelope = wigner_inv * edge_envelope
+            with nvtx_range_with_backward("PrepareWignerInvEnvelope") as env_nvtx_ctx:
+                wigner_inv_env_in, edge_envelope_in = env_nvtx_ctx.push(
+                    wigner_inv_in, edge_envelope
+                )
+                if wigner_inv_env_in.ndim == 3:
+                    edge_envelope_in = edge_envelope_in.unsqueeze(-1)
+                wigner_inv_envelope = wigner_inv_env_in * edge_envelope_in
+                wigner_inv_envelope = env_nvtx_ctx.pop(wigner_inv_envelope)
 
             x_message = self.edge_degree_embedding(
                 x_message,
                 x_edge,
                 data_dict["scatter_target"],
                 wigner_inv_envelope,
+            )
+            x_message, x_edge, wigner_inv_envelope = edge_nvtx_ctx.pop(
+                x_message, x_edge, wigner_inv_envelope
             )
 
         ###############################################################
@@ -907,17 +922,33 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         # Get edge embeddings for each layer
         # General backend: raw x_edge (rad_func computed inside SO2_Convolution)
         # Fast backends: precomputed radials
-        with _record_cuda_nvtx_range("layer_radial_emb"):
-            x_edge_per_layer = self.backend.get_layer_radial_emb(x_edge, self)
+        with nvtx_range_with_backward("layer_radial_emb") as nvtx_ctx:
+            x_edge_in = nvtx_ctx.push(x_edge)
+            x_edge_per_layer = self.backend.get_layer_radial_emb(x_edge_in, self)
+            if len(x_edge_per_layer) == 1:
+                x_edge_per_layer = [nvtx_ctx.pop(x_edge_per_layer[0])]
+            elif len(x_edge_per_layer) > 1:
+                x_edge_per_layer = list(nvtx_ctx.pop(*x_edge_per_layer))
 
         for i in range(self.num_layers):
-            with _record_cuda_nvtx_range(f"message passing {i}"):
-                x_message = self.blocks[i](
+            with nvtx_range_with_backward(f"message passing {i}") as nvtx_ctx:
+                (
+                    x_message,
+                    x_edge_layer,
+                    wigner_layer,
+                    wigner_inv_layer,
+                ) = nvtx_ctx.push(
                     x_message,
                     x_edge_per_layer[i],
-                    graph_dict["edge_index"],
                     wigner,
                     wigner_inv_envelope,
+                )
+                x_message = self.blocks[i](
+                    x_message,
+                    x_edge_layer,
+                    graph_dict["edge_index"],
+                    wigner_layer,
+                    wigner_inv_layer,
                     total_atoms_across_gp_ranks=data_dict["atomic_numbers_full"].shape[
                         0
                     ],
@@ -933,6 +964,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                     natoms=data_dict["natoms"],
                     batch=data_dict["batch"],
                 )
+                x_message = nvtx_ctx.pop(x_message)
 
         # Final layer norm
         x_message = self.norm(x_message)
@@ -1146,16 +1178,38 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
 
         outputs = {}
 
-        # Use shared energy computation from parent class
-        with _record_cuda_nvtx_range("compute_energy"):
+        # Determine if we need create_graph for higher-order derivatives
+        # Hessian computation requires second derivatives, so we need create_graph=True
+        create_graph = self.training or self.regress_config.hessian
+        has_autograd_forces_or_stress = (
+            self.regress_config.stress and not self.regress_config.direct_stress
+        ) or (self.regress_config.forces and not self.regress_config.direct_forces)
+
+        # Use shared energy computation from parent class.
+        # Under conservative training with create_graph=True, energy_block's
+        # WeightBackward is structurally split across the energy-loss branch
+        # and the double-backward branch (after message passing BackwardBackward),
+        # so restrict compute_energy's backward range to ForceBackward to avoid
+        # a long-lived WeightBackward range spanning message passing BackwardBackward.
+        energy_bwd_phases = (
+            ("ForceBackward",)
+            if (create_graph and has_autograd_forces_or_stress)
+            else None
+        )
+        with nvtx_range_with_backward(
+            "compute_energy", backward_phases=energy_bwd_phases
+        ) as nvtx_ctx:
+            node_emb_in = nvtx_ctx.push(emb["node_embedding"])
+            emb_for_energy = {**emb, "node_embedding": node_emb_in}
             energy, energy_part = compute_energy(
-                emb,
+                emb_for_energy,
                 self.energy_block,
                 data["batch"],
                 len(data["natoms"]),
                 natoms=data["natoms"],
                 reduce=self.reduce,
             )
+            energy, energy_part = nvtx_ctx.pop(energy, energy_part)
 
         outputs[energy_key] = {"energy": energy} if self.wrap_property else energy
 
@@ -1165,17 +1219,13 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
                 {"embeddings": embeddings} if self.wrap_property else embeddings
             )
 
-        # Determine if we need create_graph for higher-order derivatives
-        # Hessian computation requires second derivatives, so we need create_graph=True
-        create_graph = self.training or self.regress_config.hessian
-
         if self.regress_config.stress and not self.regress_config.direct_stress:
             range_name = (
                 "AutogradForcesAndStress.total." f"create_graph_{int(create_graph)}"
             )
             with (
-                _record_cuda_nvtx_range(range_name, synchronize=True),
-                _record_cuda_nvtx_range("compute_forces_and_stress"),
+                record_cuda_nvtx_range(range_name, synchronize=True),
+                record_cuda_nvtx_range("compute_forces_and_stress"),
             ):
                 forces, stress = compute_forces_and_stress(
                     energy_part,
@@ -1192,12 +1242,10 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
         elif self.regress_config.forces and not self.regress_config.direct_forces:
             range_name = f"AutogradForces.total.create_graph_{int(create_graph)}"
             with (
-                _record_cuda_nvtx_range(range_name, synchronize=True),
-                _record_cuda_nvtx_range("compute_forces"),
+                record_cuda_nvtx_range(range_name, synchronize=True),
+                record_cuda_nvtx_range("compute_forces"),
             ):
-                forces = compute_forces(
-                    energy_part, data["pos"], training=create_graph
-                )
+                forces = compute_forces(energy_part, data["pos"], training=create_graph)
             outputs[forces_key] = {"forces": forces} if self.wrap_property else forces
         else:
             forces = None
@@ -1281,10 +1329,12 @@ class Linear_Force_Head(nn.Module, HeadInterface):
         l0_l1_embedding = get_l_component_range(emb["node_embedding"], l_min=0, l_max=1)
         forces_output = self.linear(l0_l1_embedding)
 
-        with _record_cuda_nvtx_range("L1CoefficientsToForces"):
+        with nvtx_range_with_backward("L1CoefficientsToForces") as nvtx_ctx:
+            forces_output = nvtx_ctx.push(forces_output)
             # Extract L=1 (vector) component from the output
             forces = get_l_component_range(forces_output, l_min=1, l_max=1)
             forces = forces.view(-1, 3).contiguous()
+            forces = nvtx_ctx.pop(forces)
 
         if gp_utils.initialized():
             forces = gp_utils.gather_from_model_parallel_region(

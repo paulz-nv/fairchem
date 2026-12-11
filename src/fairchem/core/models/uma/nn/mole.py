@@ -9,12 +9,12 @@ LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+
+from fairchem.core.common.nvtx import nvtx_range_with_backward
 
 from .matmul import linear_with_folded_batch
 
@@ -23,9 +23,6 @@ from .matmul import linear_with_folded_batch
 #   * "fairchem_cpp" -> the compiled fairchem_cpp.ops.segment_mm extension
 # Both are optional at import time; the concrete op is bound once by
 # ``replace_linear_with_MOLE`` and passed in as ``segment_mm_fn``.
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 # Canonical values accepted by ``moe_layer_type``. ``"dgl"`` is intentionally
 # NOT accepted: it historically meant fairchem_cpp but was later repurposed to
@@ -53,22 +50,6 @@ def normalize_mole_layer_type(name: str) -> str:
 def is_moledgl_backend(name: str) -> bool:
     """True if ``name`` selects a ``MOLEDGL`` (cuBLAS/C++) backend."""
     return name in _MOLEDGL_BACKENDS
-
-
-@contextmanager
-def _record_mole_nvtx_range(name: str, enabled: bool) -> Iterator[None]:
-    """
-    Mark MOLE CUDA work for Nsight Systems.
-    """
-    if not enabled:
-        yield
-        return
-
-    torch.cuda.nvtx.range_push(name)
-    try:
-        yield
-    finally:
-        torch.cuda.nvtx.range_pop()
 
 
 def interval_intersection(interval1, interval2):
@@ -158,21 +139,28 @@ class MOLEDGL(torch.nn.Module):
         self.segment_mm_fn = segment_mm_fn
 
     def forward(self, x):
-        nvtx_enabled = x.is_cuda
-        with _record_mole_nvtx_range("MOLE", nvtx_enabled):
-            with _record_mole_nvtx_range(
-                "MOLE::expert_weight_blend", nvtx_enabled
-            ), torch.autocast(
-                device_type=self.weights.device.type,
-                enabled=False,
+        with nvtx_range_with_backward("MOLE") as mole_nvtx:
+            x = mole_nvtx.push(x)
+            with (
+                nvtx_range_with_backward("MOLE::expert_weight_blend") as blend_nvtx,
+                torch.autocast(
+                    device_type=self.weights.device.type,
+                    enabled=False,
+                ),
             ):
-                weights = torch.einsum(
-                    "eoi, be->bio",
+                mole_weights, mixing_coeffs = blend_nvtx.push(
                     self.weights,
                     self.global_mole_tensors.expert_mixing_coefficients,
                 )
+                weights = torch.einsum(
+                    "eoi, be->bio",
+                    mole_weights,
+                    mixing_coeffs,
+                )
+                weights = blend_nvtx.pop(weights)
             x_shape = x.shape
-            with _record_mole_nvtx_range("MOLE::segment_mm", nvtx_enabled):
+            with nvtx_range_with_backward("MOLE::segment_mm") as mm_nvtx:
+                x = mm_nvtx.push(x)
                 if x.ndim == 2:
                     r = self.segment_mm_fn(
                         x, weights, self.global_mole_tensors.mole_sizes
@@ -185,9 +173,10 @@ class MOLEDGL(torch.nn.Module):
                     ).reshape(*x_shape[:-1], -1)
                 else:
                     raise ValueError("x.ndim not in (2,3) not allowed")
+                r = mm_nvtx.pop(r)
             if self.bias is not None:
-                r += self.bias
-            return r
+                r = r + self.bias
+            return mole_nvtx.pop(r)
 
 
 class MOLE(torch.nn.Module):
@@ -231,19 +220,25 @@ class MOLE(torch.nn.Module):
         return linear
 
     def forward(self, x):
-        nvtx_enabled = x.is_cuda
-        with _record_mole_nvtx_range("MOLE", nvtx_enabled):
-            with _record_mole_nvtx_range(
-                "MOLE::expert_weight_blend", nvtx_enabled
-            ), torch.autocast(
-                device_type=self.weights.device.type,
-                enabled=False,
+        with nvtx_range_with_backward("MOLE") as mole_nvtx:
+            x = mole_nvtx.push(x)
+            with (
+                nvtx_range_with_backward("MOLE::expert_weight_blend") as blend_nvtx,
+                torch.autocast(
+                    device_type=self.weights.device.type,
+                    enabled=False,
+                ),
             ):
-                weights = torch.einsum(
-                    "eoi, be->boi",
+                mole_weights, mixing_coeffs = blend_nvtx.push(
                     self.weights,
                     self.global_mole_tensors.expert_mixing_coefficients,
                 )
+                weights = torch.einsum(
+                    "eoi, be->boi",
+                    mole_weights,
+                    mixing_coeffs,
+                )
+                weights = blend_nvtx.pop(weights)
 
             out = []
             ac_start_idx = self.global_mole_tensors.ac_start_idx
@@ -263,7 +258,8 @@ class MOLE(torch.nn.Module):
             # (5,10),(10,15)
             input_segment = (ac_start_idx, ac_start_idx + x.shape[0])
 
-            with _record_mole_nvtx_range("MOLE::linear", nvtx_enabled):
+            with nvtx_range_with_backward("MOLE::linear") as linear_nvtx:
+                x = linear_nvtx.push(x)
                 for n, mole_segment in enumerate(mole_intervals):
                     interval_overlap = interval_intersection(
                         input_segment, mole_segment
@@ -276,9 +272,10 @@ class MOLE(torch.nn.Module):
                                 x[start:end], weights[n], bias=self.bias
                             )
                         )
+                result = torch.concatenate(out, dim=0)
+                result = linear_nvtx.pop(result)
 
-            result = torch.concatenate(out, dim=0)
             assert (
                 result.shape[0] == x.shape[0]
             ), f"result shape {result.shape}, does not match input shape {x.shape} at dim 0"
-            return result
+            return mole_nvtx.pop(result)
