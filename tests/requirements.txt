@@ -23,7 +23,7 @@ ray[serve]==2.59.0
 protobuf<7
 ipykernel==7.4.0
 jupyter_book==2.1.7
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 # Provides --suppress-no-test-exit-code so the CI workflow can stop
 # treating pytest exit 5 ("no tests collected") as a failure without
 # shell-idiom workarounds. Used by .github/workflows/test.yml in every
